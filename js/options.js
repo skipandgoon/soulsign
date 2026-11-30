@@ -1286,13 +1286,70 @@ exports.check = async function(param) {
     return url;
   }
 
+  // ---- GitHub 加速通道：不依赖本地代理也能拉 raw ----
+  const MIRROR_KEY = "soulsign_raw_mirror";
+
+  function mirrorUrls(rawUrl) {
+    const list = [];
+    const clean = String(rawUrl).split("?")[0];
+    const m = clean.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/);
+    const add = (label, url) => {
+      if (url && !list.some((x) => x.url === url)) list.push({ label, url });
+    };
+    add("direct", rawUrl);
+    add("ghfast", `https://ghfast.top/${clean}`);
+    add("ghproxy", `https://ghproxy.net/${clean}`);
+    if (m) {
+      const owner = m[1];
+      const repo = m[2];
+      const branch = m[3];
+      const path = m[4];
+      add("jsdelivr", `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${path}`);
+      add("statically", `https://cdn.statically.io/gh/${owner}/${repo}/${branch}/${path}`);
+    }
+    let prefer = "";
+    try {
+      prefer = localStorage.getItem(MIRROR_KEY) || "";
+    } catch (e) {}
+    list.sort((a, b) => (a.label === prefer ? -1 : b.label === prefer ? 1 : 0));
+    return list;
+  }
+
+  async function fetchRaw(rawUrl) {
+    const list = mirrorUrls(rawUrl);
+    const errors = [];
+    for (const item of list) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), item.label === "direct" ? 6000 : 10000);
+      try {
+        const r = await fetch(item.url, { cache: "no-store", signal: ctrl.signal });
+        clearTimeout(timer);
+        if (!r.ok) {
+          errors.push(`${item.label} HTTP ${r.status}`);
+          continue;
+        }
+        const text = await r.text();
+        if (!text || text.length < 20) {
+          errors.push(`${item.label} 内容为空`);
+          continue;
+        }
+        try {
+          localStorage.setItem(MIRROR_KEY, item.label);
+        } catch (e) {}
+        return text;
+      } catch (e) {
+        clearTimeout(timer);
+        errors.push(`${item.label} ${e && e.name === "AbortError" ? "超时" : (e && e.message) || e}`);
+      }
+    }
+    throw new Error(`下载失败（直连 + 5 个加速通道都没通）：${errors.join(" / ")}`);
+  }
+
   async function importFromUrl() {
-    const url = window.prompt("粘贴脚本 raw 链接（raw.githubusercontent.com/...）", "");
+    const url = window.prompt("粘贴脚本链接（GitHub 页面地址 / raw 链接都行）", "");
     if (!url) return;
     const rawUrl = toRawUrl(url);
-    const r = await fetch(rawUrl, { cache: "no-store" });
-    if (!r.ok) throw new Error(`下载失败 HTTP ${r.status}`);
-    const code = await r.text();
+    const code = await fetchRaw(rawUrl);
     if (!/==UserScript==/.test(code)) throw new Error("这不是魂签脚本（缺少 ==UserScript== 头）");
     await send(MESSAGE_PATHS.taskAdd, code);
     await refreshViewAfterMutation();
@@ -1611,9 +1668,13 @@ exports.check = async function(param) {
   }
 
   async function fetchRepoManifest() {
-    const resp = await fetch(repoRawUrl("manifest.json"));
-    if (!resp.ok) throw new Error(`仓库读取失败 ${resp.status}`);
-    const data = await resp.json();
+    const text = await fetchRaw(repoRawUrl("manifest.json"));
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      throw new Error("manifest.json 不是合法 JSON（加速通道可能返回了错误页）");
+    }
     if (!Array.isArray(data.scripts)) throw new Error("manifest.json 格式不对");
     return data;
   }
@@ -1672,9 +1733,7 @@ exports.check = async function(param) {
 
   async function installRepoScript(item) {
     if (!item) throw new Error("找不到该脚本");
-    const resp = await fetch(repoRawUrl(item.file));
-    if (!resp.ok) throw new Error(`脚本读取失败 ${resp.status}`);
-    const code = await resp.text();
+    const code = await fetchRaw(repoRawUrl(item.file));
     if (!/==UserScript==/.test(code)) throw new Error("脚本头不合法，已中止");
     const before = findTaskByKey(`${item.author || ""}/${item.name || ""}`);
     const kept = before
